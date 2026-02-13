@@ -39,6 +39,8 @@ import org.opencms.util.CmsRequestUtil;
 
 import java.io.IOException;
 
+import javax.servlet.RequestDispatcher;
+import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
@@ -97,6 +99,12 @@ public class CmsWorkplaceUiService {
 
     /** Whether this service is initialized. */
     private boolean m_initialized;
+
+    /** Request attribute key for storing the authenticated CmsObject. */
+    public static final String ATTR_CMS_OBJECT = "org.opencms.microservices.workplace.CmsObject";
+
+    /** The Vaadin servlet path for RequestDispatcher forwarding. */
+    private static final String VAADIN_SERVLET_PATH = "/workplace";
 
     /**
      * Private constructor.
@@ -178,9 +186,14 @@ public class CmsWorkplaceUiService {
      *   <li>Update session info</li>
      * </ol>
      *
+     * <p>Since this is a modular monolith (same JVM), after authentication and session update,
+     * the CmsObject is stored as a request attribute and the request is forwarded to the
+     * original CmsUIServlet via {@link RequestDispatcher#forward}. This preserves the Vaadin
+     * lifecycle while allowing the microservice to handle cross-cutting concerns.
+     *
      * @param req the HTTP servlet request
      * @param res the HTTP servlet response
-     * @return the authenticated CmsObject for further processing by the Vaadin layer, or null if request was handled
+     * @return the authenticated CmsObject, or null if request was fully handled
      * @throws IOException if an I/O error occurs
      */
     public CmsObject handleRequest(HttpServletRequest req, HttpServletResponse res) throws IOException {
@@ -188,6 +201,7 @@ public class CmsWorkplaceUiService {
         CmsRequestUtil.disableCrossSiteFrameEmbedding(res);
 
         if (req.getRequestURI().contains("/VAADIN")) {
+            forwardToVaadinServlet(req, res);
             return null;
         }
 
@@ -211,6 +225,8 @@ public class CmsWorkplaceUiService {
         try {
             CmsObject cms = m_authService.authenticateRequest(req, res);
             OpenCms.getSessionManager().updateSessionInfo(cms, req, isHeartbeatRequest(req));
+            req.setAttribute(ATTR_CMS_OBJECT, cms);
+            forwardToVaadinServlet(req, res);
             return cms;
         } catch (CmsRoleViolationException rv) {
             LOG.debug(rv.getLocalizedMessage(), rv);
@@ -258,5 +274,43 @@ public class CmsWorkplaceUiService {
     public boolean isInitialized() {
 
         return m_initialized;
+    }
+
+    /**
+     * Forwards the request to the original CmsUIServlet (Vaadin) via RequestDispatcher.
+     *
+     * <p>The original CmsUIServlet stored the CmsObject in a ThreadLocal and called
+     * {@code super.service(req, res)} to delegate to Vaadin. In the modular monolith,
+     * we store the CmsObject as a request attribute (see {@link #ATTR_CMS_OBJECT})
+     * and use RequestDispatcher.forward() to delegate to the Vaadin servlet registered
+     * at {@code /workplace/*}.
+     *
+     * @param req the HTTP request
+     * @param res the HTTP response
+     * @throws IOException if forwarding fails
+     */
+    private void forwardToVaadinServlet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+
+        try {
+            RequestDispatcher dispatcher = req.getServletContext().getNamedDispatcher("CmsUIServlet");
+            if (dispatcher != null) {
+                dispatcher.forward(req, res);
+            } else {
+                dispatcher = req.getRequestDispatcher(VAADIN_SERVLET_PATH + req.getPathInfo());
+                if (dispatcher != null) {
+                    dispatcher.forward(req, res);
+                } else {
+                    LOG.error("No RequestDispatcher available for Vaadin servlet forwarding");
+                    if (!res.isCommitted()) {
+                        res.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Vaadin servlet unavailable");
+                    }
+                }
+            }
+        } catch (ServletException e) {
+            LOG.error("Error forwarding to Vaadin servlet", e);
+            if (!res.isCommitted()) {
+                res.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, e.getLocalizedMessage());
+            }
+        }
     }
 }
