@@ -27,22 +27,26 @@
 
 package org.opencms.microservices.shared.auth;
 
-import org.opencms.db.CmsDefaultUsers;
 import org.opencms.file.CmsObject;
 import org.opencms.file.CmsRequestContext;
 import org.opencms.file.CmsUser;
 import org.opencms.main.CmsException;
 import org.opencms.main.CmsLog;
+import org.opencms.main.CmsSessionInfo;
 import org.opencms.main.OpenCms;
-import org.opencms.security.I_CmsAuthorizationHandler;
+import org.opencms.site.CmsSite;
+import org.opencms.util.CmsUUID;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -102,8 +106,14 @@ public class CmsAuthenticationService {
     /** The token secret used for generating tokens. */
     private final String m_tokenSecret;
 
+    /** Scheduled executor for periodic token cleanup. */
+    private final ScheduledExecutorService m_cleanupExecutor;
+
     /** The default token expiry time in milliseconds (30 minutes, matching session-config in web.xml). */
     private static final long DEFAULT_TOKEN_EXPIRY_MS = 30 * 60 * 1000;
+
+    /** Atomic counter for unique token generation. */
+    private static final AtomicLong TOKEN_COUNTER = new AtomicLong(0);
 
     /**
      * Token information stored in the cache.
@@ -197,6 +207,12 @@ public class CmsAuthenticationService {
 
         m_tokenCache = new ConcurrentHashMap<>();
         m_tokenSecret = tokenSecret;
+        m_cleanupExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "CmsAuthTokenCleanup");
+            t.setDaemon(true);
+            return t;
+        });
+        m_cleanupExecutor.scheduleAtFixedRate(this::cleanupExpiredTokens, 5, 5, TimeUnit.MINUTES);
     }
 
     /**
@@ -253,7 +269,7 @@ public class CmsAuthenticationService {
             }
         }
 
-        CmsObject cms = OpenCms.initCmsObject(OpenCms.getDefaultUsers().getUserGuest());
+        CmsObject cms = initCmsObjectFromOriginalChain(req, res);
         String newToken = generateToken(cms);
         res.setHeader(HEADER_AUTH_TOKEN, newToken);
         return cms;
@@ -276,7 +292,7 @@ public class CmsAuthenticationService {
         String siteRoot = context.getSiteRoot();
         String projectName = context.getCurrentProject().getName();
 
-        String tokenData = user.getName() + ":" + siteRoot + ":" + projectName + ":" + System.currentTimeMillis();
+        String tokenData = user.getName() + ":" + siteRoot + ":" + projectName + ":" + TOKEN_COUNTER.incrementAndGet();
         String token = hashToken(tokenData);
 
         CmsTokenInfo tokenInfo = new CmsTokenInfo(user.getName(), siteRoot, projectName, DEFAULT_TOKEN_EXPIRY_MS);
@@ -371,11 +387,73 @@ public class CmsAuthenticationService {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest((data + m_tokenSecret).getBytes(StandardCharsets.UTF_8));
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
         } catch (NoSuchAlgorithmException e) {
-            LOG.error("SHA-256 not available, falling back to simple encoding", e);
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(
-                (data + m_tokenSecret).getBytes(StandardCharsets.UTF_8));
+            throw new RuntimeException("SHA-256 is required by the JCA specification but is not available", e);
         }
+    }
+
+    /**
+     * Replicates the 3-step authentication chain from OpenCmsCore.initCmsObject(req, res).
+     *
+     * <p>Original flow (OpenCmsCore.java lines 1248-1335):
+     * <ol>
+     *   <li>Try to restore session via session manager</li>
+     *   <li>Try the authorization handler (HTTP Basic, persistent login cookies)</li>
+     *   <li>Fall back to Guest user</li>
+     * </ol>
+     *
+     * @param req the HTTP request
+     * @param res the HTTP response
+     * @return the authenticated CmsObject
+     * @throws IOException if an I/O error occurs
+     * @throws CmsException if CMS initialization fails
+     */
+    private CmsObject initCmsObjectFromOriginalChain(HttpServletRequest req, HttpServletResponse res)
+    throws IOException, CmsException {
+
+        CmsSessionInfo sessionInfo = OpenCms.getSessionManager().getSessionInfo(req);
+        if (sessionInfo != null) {
+            CmsUUID userId = sessionInfo.getUserId();
+            CmsSite site = OpenCms.getSiteManager().matchRequest(req);
+            String siteRoot = sessionInfo.getSiteRoot();
+            if (siteRoot == null) {
+                siteRoot = site.getSiteRoot();
+            }
+            try {
+                CmsObject cms = OpenCms.initCmsObject(OpenCms.getDefaultUsers().getUserGuest());
+                CmsUser user = cms.readUser(userId);
+                CmsObject sessionCms = OpenCms.initCmsObject(user.getName());
+                sessionCms.getRequestContext().setSiteRoot(siteRoot);
+                sessionCms.getRequestContext().setCurrentProject(
+                    sessionCms.readProject(sessionInfo.getProject()));
+                return sessionCms;
+            } catch (CmsException e) {
+                LOG.debug("Failed to restore session for user " + userId, e);
+            }
+        }
+
+        try {
+            CmsObject handlerCms = OpenCms.getAuthorizationHandler().initCmsObject(req);
+            if (handlerCms != null) {
+                return handlerCms;
+            }
+        } catch (Exception e) {
+            LOG.debug("Authorization handler failed", e);
+        }
+
+        CmsSite site = OpenCms.getSiteManager().matchRequest(req);
+        CmsObject guestCms = OpenCms.initCmsObject(OpenCms.getDefaultUsers().getUserGuest());
+        guestCms.getRequestContext().setSiteRoot(site.getSiteRoot());
+        return guestCms;
+    }
+
+    /**
+     * Shuts down the authentication service, stopping the scheduled cleanup executor.
+     */
+    public void shutdown() {
+
+        m_cleanupExecutor.shutdownNow();
+        LOG.info("Authentication service shutdown complete");
     }
 }
