@@ -1,0 +1,30 @@
+server:
+  port: 8085
+
+spring:
+  application:
+    name: workplace-service
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+opencms:
+  jwt:
+    secret: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+  services:
+    auth-url: http://localhost:8081
+    content-url: http://localhost:8082
+    publish-url: http://localhost:8083
+    search-url: http://localhost:8084
+    site-url: http://localhost:8086
+    module-url: http://localhost:8088
+  tracing:
+    service-name: workplace-service
+    endpoint: http://localhost:4317
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

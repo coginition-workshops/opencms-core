@@ -1,0 +1,40 @@
+server:
+  port: 8084
+
+spring:
+  application:
+    name: search-service
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: search-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "*"
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+opencms:
+  solr:
+    url: http://localhost:8983/solr
+    default-core: opencms
+    connection-timeout-ms: 5000
+    socket-timeout-ms: 30000
+  jwt:
+    secret: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+  tracing:
+    service-name: search-service
+    endpoint: http://localhost:4317
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

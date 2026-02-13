@@ -1,0 +1,33 @@
+{
+  "name": "opencms-cdc-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "opencms",
+    "database.password": "opencms_secret",
+    "database.dbname": "opencms",
+    "database.server.name": "opencms",
+    "topic.prefix": "opencms.cdc",
+    "schema.include.list": "public",
+    "table.include.list": "public.cms_users,public.cms_groups,public.cms_groupusers,public.cms_userdata,public.cms_offline_structure,public.cms_offline_resources,public.cms_offline_contents,public.cms_offline_properties,public.cms_online_structure,public.cms_online_resources,public.cms_online_contents,public.cms_online_properties,public.cms_publish_history,public.cms_publish_jobs",
+    "plugin.name": "pgoutput",
+    "slot.name": "opencms_debezium_slot",
+    "publication.name": "opencms_cdc_publication",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": false,
+    "value.converter.schemas.enable": false,
+    "transforms": "route",
+    "transforms.route.type": "org.apache.kafka.connect.transforms.RegexRouter",
+    "transforms.route.regex": "opencms\\.cdc\\.public\\.(cms_users|cms_groups|cms_groupusers|cms_userdata)",
+    "transforms.route.replacement": "opencms.cdc.auth.$1",
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": false,
+    "heartbeat.interval.ms": 10000,
+    "errors.tolerance": "all",
+    "errors.log.enable": true,
+    "errors.deadletterqueue.topic.name": "opencms.cdc.dlq",
+    "errors.deadletterqueue.context.headers.enable": true
+  }
+}

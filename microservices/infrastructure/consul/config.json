@@ -1,0 +1,106 @@
+{
+  "datacenter": "opencms-dc1",
+  "data_dir": "/consul/data",
+  "log_level": "INFO",
+  "node_name": "opencms-consul-server",
+  "server": true,
+  "bootstrap_expect": 1,
+  "ui_config": {
+    "enabled": true
+  },
+  "bind_addr": "0.0.0.0",
+  "client_addr": "0.0.0.0",
+  "connect": {
+    "enabled": true
+  },
+  "services": [
+    {
+      "id": "auth-service",
+      "name": "auth-service",
+      "port": 8081,
+      "tags": ["opencms", "auth", "v1"],
+      "check": {
+        "http": "http://auth-service:8081/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "content-service",
+      "name": "content-service",
+      "port": 8082,
+      "tags": ["opencms", "content", "v1"],
+      "check": {
+        "http": "http://content-service:8082/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "search-service",
+      "name": "search-service",
+      "port": 8084,
+      "tags": ["opencms", "search", "v1"],
+      "check": {
+        "http": "http://search-service:8084/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "publish-service",
+      "name": "publish-service",
+      "port": 8085,
+      "tags": ["opencms", "publish", "v1"],
+      "check": {
+        "http": "http://publish-service:8085/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "workplace-service",
+      "name": "workplace-service",
+      "port": 8086,
+      "tags": ["opencms", "workplace", "bff", "v1"],
+      "check": {
+        "http": "http://workplace-service:8086/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "ade-service",
+      "name": "ade-service",
+      "port": 8087,
+      "tags": ["opencms", "ade", "v1"],
+      "check": {
+        "http": "http://ade-service:8087/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "site-service",
+      "name": "site-service",
+      "port": 8088,
+      "tags": ["opencms", "site", "v1"],
+      "check": {
+        "http": "http://site-service:8088/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    },
+    {
+      "id": "module-service",
+      "name": "module-service",
+      "port": 8089,
+      "tags": ["opencms", "module", "v1"],
+      "check": {
+        "http": "http://module-service:8089/actuator/health",
+        "interval": "15s",
+        "timeout": "5s"
+      }
+    }
+  ]
+}

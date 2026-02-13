@@ -1,0 +1,35 @@
+server:
+  port: 8087
+
+spring:
+  application:
+    name: ade-service
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: ade-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "*"
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+opencms:
+  jwt:
+    secret: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+  services:
+    content-url: http://localhost:8082
+    auth-url: http://localhost:8081
+  tracing:
+    service-name: ade-service
+    endpoint: http://localhost:4317
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

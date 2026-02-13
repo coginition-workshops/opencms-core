@@ -1,0 +1,372 @@
+version: '3.9'
+
+services:
+  # ==================== Infrastructure ====================
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: opencms
+      POSTGRES_USER: opencms
+      POSTGRES_PASSWORD: opencms_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/init-databases.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opencms"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - opencms-net
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - opencms-net
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - opencms-net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - opencms-net
+
+  consul:
+    image: hashicorp/consul:1.17
+    ports:
+      - "8500:8500"
+      - "8600:8600/udp"
+    command: agent -server -bootstrap-expect=1 -ui -client=0.0.0.0
+    volumes:
+      - consul_data:/consul/data
+      - ./infrastructure/consul/config.json:/consul/config/config.json
+    networks:
+      - opencms-net
+
+  kong-database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: kong
+      POSTGRES_USER: kong
+      POSTGRES_PASSWORD: kong_secret
+    volumes:
+      - kong_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kong"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - opencms-net
+
+  kong-migration:
+    image: kong:3.5
+    depends_on:
+      kong-database:
+        condition: service_healthy
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-database
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong_secret
+    command: kong migrations bootstrap
+    networks:
+      - opencms-net
+
+  kong:
+    image: kong:3.5
+    depends_on:
+      kong-database:
+        condition: service_healthy
+      kong-migration:
+        condition: service_completed_successfully
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-database
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong_secret
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_ADMIN_GUI_URL: http://localhost:8002
+    ports:
+      - "8000:8000"
+      - "8443:8443"
+      - "8001:8001"
+      - "8002:8002"
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - opencms-net
+
+  debezium-connect:
+    image: debezium/connect:2.4
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: opencms-debezium
+      CONFIG_STORAGE_TOPIC: opencms_connect_configs
+      OFFSET_STORAGE_TOPIC: opencms_connect_offsets
+      STATUS_STORAGE_TOPIC: opencms_connect_statuses
+    volumes:
+      - ./infrastructure/debezium/connector-config.json:/debezium/connector-config.json
+    networks:
+      - opencms-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.52
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    networks:
+      - opencms-net
+
+  solr:
+    image: solr:9.4
+    ports:
+      - "8983:8983"
+    volumes:
+      - solr_data:/var/solr
+    command: solr-precreate opencms
+    networks:
+      - opencms-net
+
+  # ==================== Microservices ====================
+
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    ports:
+      - "8081:8081"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/opencms_auth
+      SPRING_DATASOURCE_USERNAME: opencms
+      SPRING_DATASOURCE_PASSWORD: opencms_secret
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  content-service:
+    build:
+      context: ./content-service
+      dockerfile: Dockerfile
+    ports:
+      - "8082:8082"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/opencms_content
+      SPRING_DATASOURCE_USERNAME: opencms
+      SPRING_DATASOURCE_PASSWORD: opencms_secret
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  search-service:
+    build:
+      context: ./search-service
+      dockerfile: Dockerfile
+    ports:
+      - "8083:8084"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_SOLR_URL: http://solr:8983/solr
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      solr:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  publish-service:
+    build:
+      context: ./publish-service
+      dockerfile: Dockerfile
+    ports:
+      - "8085:8085"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/opencms_publish
+      SPRING_DATASOURCE_USERNAME: opencms
+      SPRING_DATASOURCE_PASSWORD: opencms_secret
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  workplace-service:
+    build:
+      context: ./workplace-service
+      dockerfile: Dockerfile
+    ports:
+      - "8086:8086"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+      OPENCMS_AUTH_SERVICE_URL: http://auth-service:8081
+      OPENCMS_CONTENT_SERVICE_URL: http://content-service:8082
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  ade-service:
+    build:
+      context: ./ade-service
+      dockerfile: Dockerfile
+    ports:
+      - "8087:8087"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+      OPENCMS_CONTENT_SERVICE_URL: http://content-service:8082
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  site-service:
+    build:
+      context: ./site-service
+      dockerfile: Dockerfile
+    ports:
+      - "8088:8088"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/opencms_site
+      SPRING_DATASOURCE_USERNAME: opencms
+      SPRING_DATASOURCE_PASSWORD: opencms_secret
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+  module-service:
+    build:
+      context: ./module-service
+      dockerfile: Dockerfile
+    ports:
+      - "8089:8089"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/opencms_module
+      SPRING_DATASOURCE_USERNAME: opencms
+      SPRING_DATASOURCE_PASSWORD: opencms_secret
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENCMS_TRACING_ENDPOINT: http://jaeger:4317
+      OPENCMS_JWT_SECRET: opencms-microservices-jwt-secret-key-minimum-256-bits-long
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - opencms-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  consul_data:
+  kong_db_data:
+  solr_data:
+
+networks:
+  opencms-net:
+    driver: bridge
