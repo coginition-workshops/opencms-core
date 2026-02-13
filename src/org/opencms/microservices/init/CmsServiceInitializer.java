@@ -373,6 +373,8 @@ public class CmsServiceInitializer {
 
         LOG.info("Starting microservices shutdown...");
 
+        CmsAuthenticationService.getInstance().shutdown();
+
         CmsEventBusService.getInstance().stop();
 
         CmsServiceRegistry registry = CmsServiceRegistry.getInstance();
