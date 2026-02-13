@@ -28,6 +28,8 @@
 package org.opencms.microservices.content;
 
 import org.opencms.file.CmsObject;
+import org.opencms.file.CmsProperty;
+import org.opencms.file.CmsPropertyDefinition;
 import org.opencms.file.CmsResource;
 import org.opencms.file.CmsVfsResourceNotFoundException;
 import org.opencms.main.CmsException;
@@ -38,9 +40,9 @@ import org.opencms.microservices.shared.auth.CmsAuthenticationService;
 import org.opencms.microservices.shared.config.CmsConfigurationService;
 import org.opencms.microservices.shared.registry.CmsServiceRegistry;
 import org.opencms.microservices.shared.registry.CmsServiceRegistry.ServiceHealth;
+import org.opencms.security.CmsSecurityException;
 import org.opencms.site.CmsSite;
 import org.opencms.site.CmsSiteMatcher;
-import org.opencms.staticexport.CmsLinkManager;
 import org.opencms.util.CmsRequestUtil;
 import org.opencms.workplace.CmsWorkplace;
 
@@ -210,6 +212,9 @@ public class CmsContentDeliveryService {
             }
 
             if (resource != null) {
+                boolean forceAbsoluteLinks = checkForceAbsoluteLinks(req, cmsForLoad, resource);
+                cmsForLoad.getRequestContext().setForceAbsoluteLinks(forceAbsoluteLinks);
+
                 OpenCms.getResourceManager().loadResource(cmsForLoad, resource, req, res);
                 if (cmsForLoad == cms) {
                     OpenCms.getSessionManager().updateSessionInfo(cms, req);
@@ -286,12 +291,49 @@ public class CmsContentDeliveryService {
             if (!res.isCommitted()) {
                 if (t instanceof CmsVfsResourceNotFoundException) {
                     res.sendError(HttpServletResponse.SC_NOT_FOUND, t.getLocalizedMessage());
+                } else if (t instanceof CmsSecurityException) {
+                    boolean isGuest = (cms != null) && cms.getRequestContext().getCurrentUser().isGuestUser();
+                    if (isGuest) {
+                        res.sendError(HttpServletResponse.SC_UNAUTHORIZED, t.getLocalizedMessage());
+                    } else {
+                        res.sendError(HttpServletResponse.SC_FORBIDDEN, t.getLocalizedMessage());
+                    }
                 } else {
                     res.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, t.getLocalizedMessage());
                 }
             }
         } catch (IOException e) {
             LOG.error("Error sending error response", e);
+        }
+    }
+
+    /**
+     * Checks whether 'force absolute links' mode should be enabled.
+     *
+     * <p>Replicates OpenCmsCore.checkForceAbsoluteLinks() (lines 2822-2840).
+     * Checks if the request parameter {@code __forceAbsoluteLinks} is set to true,
+     * and if so, reads the {@code links.forceabsolute.enabled} property from the resource.
+     *
+     * @param req the HTTP request
+     * @param cms the CmsObject
+     * @param resource the resource being loaded
+     * @return true if force absolute links should be enabled
+     */
+    private boolean checkForceAbsoluteLinks(HttpServletRequest req, CmsObject cms, CmsResource resource) {
+
+        try {
+            boolean forceAbsoluteLinks = Boolean.parseBoolean(req.getParameter("__forceAbsoluteLinks"));
+            if (forceAbsoluteLinks) {
+                CmsProperty enableProp = cms.readPropertyObject(
+                    resource,
+                    CmsPropertyDefinition.PROPERTY_LINKS_FORCEABSOLUTE_ENABLED,
+                    true);
+                return Boolean.parseBoolean(enableProp.getValue());
+            }
+            return false;
+        } catch (Exception e) {
+            LOG.warn(e.getLocalizedMessage(), e);
+            return false;
         }
     }
 
