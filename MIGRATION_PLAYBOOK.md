@@ -175,8 +175,11 @@ public CmsObject authenticateRequest(HttpServletRequest req, HttpServletResponse
         }
     }
 
-    // Step 2: Delegate to original auth flow
-    CmsObject cms = OpenCmsCore.getInstance().initCmsObject(req, res);
+    // Step 2: Delegate to original 3-step auth chain
+    CmsObject cms = initCmsObjectFromOriginalChain(req, res);
+    //   2a. Session restore via CmsSessionManager.getSessionInfo(req)
+    //   2b. Authorization handler via OpenCms.getAuthorizationHandler().initCmsObject(req)
+    //   2c. Guest fallback with site root from matchRequest()
 
     // Step 3: Generate token for future inter-service calls
     String newToken = generateToken(cms);
@@ -185,7 +188,9 @@ public CmsObject authenticateRequest(HttpServletRequest req, HttpServletResponse
 }
 ```
 
-**Key transformation**: Session-based authentication is supplemented with token-based auth for inter-service communication. Tokens are SHA-256 hashed and cached in a `ConcurrentHashMap` with 30-minute expiry (matching the original `session-config` timeout in `web.xml`).
+**Key transformation**: The authentication service replicates the full 3-step auth chain from `OpenCmsCore.initCmsObject(req, res)` (lines 1248-1335): session restore, authorization handler, and Guest fallback. This preserves HTTP Basic auth, persistent login cookies, and session-based auth. Tokens are SHA-256 hashed (with `RuntimeException` on algorithm unavailability per JCA spec) and cached in a `ConcurrentHashMap` with 30-minute expiry. Token uniqueness uses an `AtomicLong` counter instead of `System.currentTimeMillis()` to prevent collisions.
+
+**Token lifecycle management**: A `ScheduledExecutorService` (single daemon thread) runs `cleanupExpiredTokens()` every 5 minutes to prevent memory leaks. The executor is shut down via `CmsAuthenticationService.shutdown()`, called from `CmsServiceInitializer.shutdownAll()`.
 
 ### 3.2 Configuration Service
 
@@ -328,6 +333,8 @@ Key preserved behaviors:
 4. **Resource init handlers**: `I_CmsResourceInit` chain preserved
 5. **Alternative CmsObject**: Resource init handlers can substitute a different CmsObject
 6. **Session tracking**: Session info updated after resource load
+7. **Force absolute links**: `checkForceAbsoluteLinks()` replicates `OpenCmsCore.checkForceAbsoluteLinks()` (lines 2822-2840), checking the `__forceAbsoluteLinks` request parameter and reading the `links.forceabsolute.enabled` property
+8. **Security exception handling**: `CmsSecurityException` returns 401 for guest users (unauthorized) and 403 for authenticated users (forbidden), matching the original `errorHandling()` behavior
 
 ---
 
@@ -427,7 +434,7 @@ The original `CmsUIServlet` stored the `CmsObject` in a `ThreadLocal`:
 private ThreadLocal<CmsObject> m_perThreadCmsObject;
 ```
 
-In the microservice, the `CmsObject` is returned directly from `handleRequest()` for the Vaadin layer to use, eliminating the thread-local storage.
+In the microservice, the `CmsObject` is stored as a request attribute (`org.opencms.microservices.workplace.CmsObject`) and the request is forwarded to the original CmsUIServlet via `RequestDispatcher.forward()`. This preserves the Vaadin servlet lifecycle while allowing the microservice to handle cross-cutting concerns (authentication, session updates, workplace site validation). The forwarding strategy tries a named dispatcher (`CmsUIServlet`) first, then falls back to path-based dispatch at `/workplace/*`.
 
 ---
 
@@ -450,6 +457,17 @@ In the microservice, the `CmsObject` is returned directly from `handleRequest()`
 2. **showResource() errors**: Caught in the try/catch in `showResource()` and delegated to `errorHandling()`
 
 3. **GWT RPC errors**: Caught in `invokeGwtService()` with specific handling for `CmsRoleViolationException`
+
+### VFS Error Page Loading
+
+The `openErrorHandler()` method now implements the full logic from `OpenCmsServlet.openErrorHandler()` (lines 515-560):
+
+1. Store error code in request attribute (`CmsRequestUtil.ATTRIBUTE_ERRORCODE`)
+2. Create a Guest `CmsObject` and set the secure request flag
+3. Set the URI to the handler path (`/system/handler/handle{errorCode}.html`)
+4. Read the error page file from VFS via `cms.readFile(handlerUri, CmsResourceFilter.IGNORE_EXPIRATION)`
+5. Load the resource via `OpenCms.getResourceManager().loadResource()`
+6. Fall back to `res.sendError(errorCode)` if VFS loading fails
 
 ### Error Classification
 
@@ -565,11 +583,21 @@ CmsRouteDefinition route = findRoute(path, requestUri);
 dispatchToService(route, path, req, res, servletConfig);
 ```
 
+Route matching uses **pathInfo only** (not the full requestUri) to prevent false matches from context paths, consistent with the original monolith's `doGet()` routing.
+
 Route priority ensures the same matching order:
 1. `/handleBuiltinService/*` (priority 100) - matches first
 2. `/handle*` (priority 90)
 3. `*.gwt` (priority 80) - suffix match
 4. `/opencms/*` (priority 10) - default fallback
+
+### Path-Based Sub-Routing within SERVICE_CONTENT
+
+The `SERVICE_CONTENT` route target handles three distinct path patterns with sub-routing:
+
+- **`/handleBuiltinService/*`**: Invokes `OpenCmsCore.invokeBuiltinService()` via reflection (since the method is protected), passing the remaining path after the prefix
+- **`/handle*`** (non-builtin): Delegates to `CmsErrorHandlingService` for handler-based requests
+- **Otherwise**: Standard content delivery via `CmsContentDeliveryService.handleRequest()`
 
 ### Health-Aware Routing
 
@@ -657,6 +685,11 @@ step.execute();
 ### Graceful Shutdown
 
 The shutdown sequence reverses the initialization order, preserving the monolith's shutdown logic from `OpenCmsCore.shutDown()` (lines 2357-2564).
+
+Shutdown order:
+1. **Authentication Service**: `CmsAuthenticationService.getInstance().shutdown()` stops the scheduled token cleanup executor
+2. **Event Bus Service**: `CmsEventBusService.getInstance().stop()` stops async event delivery
+3. **Service Registry**: All services marked as STOPPING, then STOPPED and unregistered
 
 ---
 
@@ -799,17 +832,17 @@ CmsTokenInfo info = authService.validateToken(token);
 
 | File | Lines | Phase |
 |------|-------|-------|
-| `shared/auth/CmsAuthenticationService.java` | ~310 | Phase 1 |
+| `shared/auth/CmsAuthenticationService.java` | ~460 | Phase 1 |
 | `shared/config/CmsConfigurationService.java` | ~290 | Phase 1 |
 | `shared/events/CmsEventBusService.java` | ~370 | Phase 1 |
 | `shared/registry/CmsServiceRegistry.java` | ~370 | Phase 1 |
-| `content/CmsContentDeliveryService.java` | ~280 | Phase 2 |
+| `content/CmsContentDeliveryService.java` | ~350 | Phase 2 |
 | `gwtrpc/CmsGwtRpcService.java` | ~230 | Phase 3 |
-| `workplace/CmsWorkplaceUiService.java` | ~250 | Phase 4 |
-| `error/CmsErrorHandlingService.java` | ~300 | Phase 5 |
+| `workplace/CmsWorkplaceUiService.java` | ~317 | Phase 4 |
+| `error/CmsErrorHandlingService.java` | ~393 | Phase 5 |
 | `data/CmsDataLayerService.java` | ~290 | Phase 6 |
-| `gateway/CmsApiGatewayService.java` | ~400 | Phase 7 |
-| `init/CmsServiceInitializer.java` | ~340 | Phase 8 |
+| `gateway/CmsApiGatewayService.java` | ~548 | Phase 7 |
+| `init/CmsServiceInitializer.java` | ~440 | Phase 8 |
 
 ## Appendix B: Original Source References
 
