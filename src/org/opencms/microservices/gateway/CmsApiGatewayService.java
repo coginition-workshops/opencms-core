@@ -40,6 +40,7 @@ import org.opencms.microservices.workplace.CmsWorkplaceUiService;
 import org.opencms.util.CmsRequestUtil;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -418,7 +419,7 @@ public class CmsApiGatewayService {
     public CmsRouteDefinition findRoute(String path, String requestUri) {
 
         for (CmsRouteDefinition route : m_routes) {
-            if (route.matches(path) || route.matches(requestUri)) {
+            if (route.matches(path)) {
                 return route;
             }
         }
@@ -455,7 +456,14 @@ public class CmsApiGatewayService {
 
         switch (targetService) {
             case CmsServiceRegistry.SERVICE_CONTENT:
-                CmsContentDeliveryService.getInstance().handleRequest(req, res);
+                if (path.startsWith(HANDLE_BUILTIN_SERVICE)) {
+                    String remainder = path.substring(HANDLE_BUILTIN_SERVICE.length());
+                    invokeBuiltinServiceViaReflection(remainder, req, res);
+                } else if (path.startsWith(HANDLE_PATH) && !path.startsWith(HANDLE_BUILTIN_SERVICE)) {
+                    CmsErrorHandlingService.getInstance().handleErrorRequest(req, res);
+                } else {
+                    CmsContentDeliveryService.getInstance().handleRequest(req, res);
+                }
                 break;
 
             case CmsServiceRegistry.SERVICE_GWT_RPC:
@@ -507,5 +515,33 @@ public class CmsApiGatewayService {
     public boolean isInitialized() {
 
         return m_initialized;
+    }
+
+    /**
+     * Invokes OpenCmsCore.invokeBuiltinService() via reflection since the method is protected.
+     *
+     * @param remainingPath the remaining path after /handleBuiltinService/
+     * @param req the HTTP request
+     * @param res the HTTP response
+     * @throws ServletException if invocation fails
+     */
+    private void invokeBuiltinServiceViaReflection(
+        String remainingPath,
+        HttpServletRequest req,
+        HttpServletResponse res) throws ServletException {
+
+        try {
+            Method getInstanceMethod = OpenCmsCore.class.getDeclaredMethod("getInstance");
+            getInstanceMethod.setAccessible(true);
+            Object core = getInstanceMethod.invoke(null);
+
+            Method invokeMethod = OpenCmsCore.class.getDeclaredMethod(
+                "invokeBuiltinService", String.class, HttpServletRequest.class, HttpServletResponse.class);
+            invokeMethod.setAccessible(true);
+            invokeMethod.invoke(core, remainingPath, req, res);
+        } catch (Exception e) {
+            LOG.error("Failed to invoke builtin service: " + remainingPath, e);
+            throw new ServletException("Failed to invoke builtin service: " + remainingPath, e);
+        }
     }
 }
