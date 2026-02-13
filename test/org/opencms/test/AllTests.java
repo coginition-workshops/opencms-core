@@ -132,6 +132,8 @@ public final class AllTests {
         suite.addTest(org.opencms.repository.AllTests.suite());
         suite.addTest(org.opencms.ugc.AllTests.suite());
        suite.addTest(org.opencms.ui.contextmenu.TestCmsContextMenu.suite());
+        suite.addTest(org.opencms.json.AllTests.suite());
+        suite.addTest(org.opencms.lock.AllTests.suite());
 
         TestSetup wrapper = new TestSetup(suite) {
 
