@@ -27,7 +27,9 @@
 
 package org.opencms.microservices.error;
 
+import org.opencms.file.CmsFile;
 import org.opencms.file.CmsObject;
+import org.opencms.file.CmsResourceFilter;
 import org.opencms.file.CmsVfsResourceNotFoundException;
 import org.opencms.flex.CmsFlexController;
 import org.opencms.jsp.util.CmsJspStatusBean;
@@ -43,6 +45,7 @@ import org.opencms.microservices.shared.registry.CmsServiceRegistry.ServiceHealt
 import org.opencms.security.CmsSecurityException;
 import org.opencms.staticexport.CmsStaticExportData;
 import org.opencms.staticexport.CmsStaticExportRequest;
+import org.opencms.util.CmsRequestUtil;
 import org.opencms.util.CmsStringUtil;
 
 import java.io.IOException;
@@ -352,9 +355,29 @@ public class CmsErrorHandlingService {
      */
     private void openErrorHandler(HttpServletRequest req, HttpServletResponse res, int errorCode) throws IOException {
 
-        res.setStatus(errorCode);
         String handlerUri = HANDLE_VFS_PATH + errorCode + HANDLE_VFS_SUFFIX;
-        LOG.info("Error handler for code " + errorCode + ": " + handlerUri);
+        req.setAttribute(CmsRequestUtil.ATTRIBUTE_ERRORCODE, Integer.valueOf(errorCode));
+        CmsObject cms;
+        try {
+            cms = OpenCms.initCmsObject(OpenCms.getDefaultUsers().getUserGuest());
+            cms.getRequestContext().setSecureRequest(OpenCms.getSiteManager().usesSecureSite(req));
+        } catch (CmsException e) {
+            LOG.warn("Could not initialize CmsObject for error handler (code=" + errorCode + ", uri=" + handlerUri + ")", e);
+            if (!res.isCommitted()) {
+                res.sendError(errorCode, e.getLocalizedMessage());
+            }
+            return;
+        }
+        try {
+            cms.getRequestContext().setUri(handlerUri);
+            CmsFile file = cms.readFile(handlerUri, CmsResourceFilter.IGNORE_EXPIRATION);
+            OpenCms.getResourceManager().loadResource(cms, file, req, res);
+        } catch (Exception e) {
+            LOG.warn("Could not load VFS error page (code=" + errorCode + ", uri=" + handlerUri + ")", e);
+            if (!res.isCommitted()) {
+                res.sendError(errorCode, e.getLocalizedMessage());
+            }
+        }
     }
 
     /**
